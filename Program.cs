@@ -1,12 +1,12 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.Windows.Forms;
-using System.Management;
 using System.Runtime.InteropServices;
 using System.Collections.Generic;
 using System.Linq;
 using Microsoft.Win32;
 using System.Diagnostics;
+using System.Text;
 
 namespace HardwareToggle
 {
@@ -16,45 +16,14 @@ namespace HardwareToggle
         public string DeviceId { get; set; }
         public string ClassGuid { get; set; }
         public bool IsEnabled { get; set; }
-        public string Manufacturer { get; set; }
-        public string DeviceClass { get; set; }
-        public string LocationInfo { get; set; }
-        public string HardwareIds { get; set; }
 
-        public override string ToString()
-        {
-            var parts = new List<string> { Name };
-
-            if (!string.IsNullOrEmpty(Manufacturer) && Manufacturer != "Unknown")
-                parts.Add($"[{Manufacturer}]");
-
-            if (!string.IsNullOrEmpty(LocationInfo))
-                parts.Add($"({LocationInfo})");
-            else if (!string.IsNullOrEmpty(DeviceClass))
-                parts.Add($"({DeviceClass})");
-
-            return string.Join(" ", parts);
-        }
-
-        public string GetDetailedInfo()
-        {
-            var info = new System.Text.StringBuilder();
-            info.AppendLine($"Name: {Name}");
-            if (!string.IsNullOrEmpty(Manufacturer))
-                info.AppendLine($"Manufacturer: {Manufacturer}");
-            if (!string.IsNullOrEmpty(DeviceClass))
-                info.AppendLine($"Class: {DeviceClass}");
-            if (!string.IsNullOrEmpty(LocationInfo))
-                info.AppendLine($"Location: {LocationInfo}");
-            info.AppendLine($"Device ID: {DeviceId}");
-            if (!string.IsNullOrEmpty(HardwareIds))
-                info.AppendLine($"Hardware ID: {HardwareIds}");
-            return info.ToString();
-        }
+        public override string ToString() => Name;
     }
 
     public class DeviceManager
     {
+        // ── SetupAPI imports ──────────────────────────────────────────────────
+
         [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Auto)]
         private static extern IntPtr SetupDiGetClassDevs(
             ref Guid ClassGuid,
@@ -62,7 +31,7 @@ namespace HardwareToggle
             IntPtr hwndParent,
             uint Flags);
 
-        [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        [DllImport("setupapi.dll", SetLastError = true)]
         private static extern bool SetupDiEnumDeviceInfo(
             IntPtr DeviceInfoSet,
             uint MemberIndex,
@@ -82,6 +51,14 @@ namespace HardwareToggle
             out uint RequiredSize);
 
         [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Auto)]
+        private static extern bool SetupDiGetDeviceInstanceId(
+            IntPtr DeviceInfoSet,
+            ref SP_DEVINFO_DATA DeviceInfoData,
+            StringBuilder DeviceInstanceId,
+            uint DeviceInstanceIdSize,
+            out uint RequiredSize);
+
+        [DllImport("setupapi.dll", SetLastError = true, CharSet = CharSet.Auto)]
         private static extern bool SetupDiSetClassInstallParams(
             IntPtr DeviceInfoSet,
             ref SP_DEVINFO_DATA DeviceInfoData,
@@ -93,6 +70,8 @@ namespace HardwareToggle
             uint InstallFunction,
             IntPtr DeviceInfoSet,
             ref SP_DEVINFO_DATA DeviceInfoData);
+
+        // ── Structs ───────────────────────────────────────────────────────────
 
         [StructLayout(LayoutKind.Sequential)]
         private struct SP_DEVINFO_DATA
@@ -119,133 +98,185 @@ namespace HardwareToggle
             public uint InstallFunction;
         }
 
+        // ── Constants ─────────────────────────────────────────────────────────
+
         private const uint DIGCF_PRESENT = 0x00000002;
         private const uint DIGCF_ALLCLASSES = 0x00000004;
         private const uint SPDRP_FRIENDLYNAME = 0x0000000C;
         private const uint SPDRP_DEVICEDESC = 0x00000000;
+        private const uint SPDRP_CONFIGFLAGS = 0x0000000A;
+        private const uint CONFIGFLAG_DISABLED = 0x00000001;
         private const uint DIF_PROPERTYCHANGE = 0x00000012;
         private const uint DICS_ENABLE = 0x00000001;
         private const uint DICS_DISABLE = 0x00000002;
         private const uint DICS_FLAG_GLOBAL = 0x00000001;
-        private const uint DIF_REMOVE = 0x00000005;
+
+        // ── Helpers ───────────────────────────────────────────────────────────
+
+        private static string GetDeviceProperty(IntPtr deviceInfoSet,
+            ref SP_DEVINFO_DATA deviceInfoData, uint property)
+        {
+            SetupDiGetDeviceRegistryProperty(deviceInfoSet, ref deviceInfoData,
+                property, out _, IntPtr.Zero, 0, out uint requiredSize);
+
+            if (requiredSize == 0) return null;
+
+            IntPtr buffer = Marshal.AllocHGlobal((int)requiredSize);
+            try
+            {
+                if (SetupDiGetDeviceRegistryProperty(deviceInfoSet, ref deviceInfoData,
+                    property, out _, buffer, requiredSize, out _))
+                {
+                    return Marshal.PtrToStringAuto(buffer)?.Trim();
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+            return null;
+        }
+
+        private static string GetDeviceInstanceId(IntPtr deviceInfoSet,
+            ref SP_DEVINFO_DATA deviceInfoData)
+        {
+            var sb = new StringBuilder(512);
+            if (SetupDiGetDeviceInstanceId(deviceInfoSet, ref deviceInfoData,
+                sb, (uint)sb.Capacity, out _))
+                return sb.ToString();
+            return null;
+        }
+
+        private static bool GetDeviceEnabledStatus(IntPtr deviceInfoSet,
+            ref SP_DEVINFO_DATA deviceInfoData)
+        {
+            SetupDiGetDeviceRegistryProperty(deviceInfoSet, ref deviceInfoData,
+                SPDRP_CONFIGFLAGS, out _, IntPtr.Zero, 0, out uint requiredSize);
+
+            if (requiredSize == 0) return true;
+
+            IntPtr buffer = Marshal.AllocHGlobal((int)requiredSize);
+            try
+            {
+                if (SetupDiGetDeviceRegistryProperty(deviceInfoSet, ref deviceInfoData,
+                    SPDRP_CONFIGFLAGS, out _, buffer, requiredSize, out _))
+                {
+                    uint flags = (uint)Marshal.ReadInt32(buffer);
+                    return (flags & CONFIGFLAG_DISABLED) == 0;
+                }
+            }
+            finally
+            {
+                Marshal.FreeHGlobal(buffer);
+            }
+            return true;
+        }
+
+        private static IntPtr OpenAllDevices()
+        {
+            Guid nullGuid = Guid.Empty;
+            return SetupDiGetClassDevs(ref nullGuid, IntPtr.Zero, IntPtr.Zero,
+                DIGCF_PRESENT | DIGCF_ALLCLASSES);
+        }
+
+        // ── Public API ────────────────────────────────────────────────────────
 
         public static List<HardwareDevice> GetAllDevices()
         {
             var devices = new List<HardwareDevice>();
+            IntPtr deviceInfoSet = OpenAllDevices();
+
+            if (deviceInfoSet == new IntPtr(-1))
+            {
+                MessageBox.Show("Failed to enumerate devices.", "Error",
+                    MessageBoxButtons.OK, MessageBoxIcon.Error);
+                return devices;
+            }
 
             try
             {
-                // Test WMI connectivity first
-                ManagementScope scope = new ManagementScope("\\\\.\\ROOT\\CIMV2");
+                var deviceInfoData = new SP_DEVINFO_DATA();
+                deviceInfoData.cbSize = (uint)Marshal.SizeOf(deviceInfoData);
+                uint index = 0;
 
-                try
+                while (SetupDiEnumDeviceInfo(deviceInfoSet, index, ref deviceInfoData))
                 {
-                    scope.Connect();
-                }
-                catch (Exception ex)
-                {
-                    throw new Exception($"Cannot connect to WMI: {ex.Message}", ex);
-                }
+                    string name =
+                        GetDeviceProperty(deviceInfoSet, ref deviceInfoData, SPDRP_FRIENDLYNAME) ??
+                        GetDeviceProperty(deviceInfoSet, ref deviceInfoData, SPDRP_DEVICEDESC) ??
+                        "Unknown Device";
 
-                var query = new ObjectQuery("SELECT * FROM Win32_PnPEntity");
+                    string instanceId = GetDeviceInstanceId(deviceInfoSet, ref deviceInfoData);
+                    bool isEnabled = GetDeviceEnabledStatus(deviceInfoSet, ref deviceInfoData);
 
-                using (var searcher = new ManagementObjectSearcher(scope, query))
-                {
-                    // Set options for better reliability
-                    searcher.Options.Timeout = TimeSpan.FromSeconds(10);
-
-                    ManagementObjectCollection collection = null;
-
-                    try
+                    if (!string.IsNullOrEmpty(instanceId))
                     {
-                        collection = searcher.Get();
-                    }
-                    catch (ManagementException ex)
-                    {
-                        throw new Exception($"WMI query failed: {ex.Message}\nError Code: {ex.ErrorCode}", ex);
-                    }
-
-                    if (collection == null || collection.Count == 0)
-                    {
-                        throw new Exception("WMI query returned no results. This might be a permissions issue.");
-                    }
-
-                    foreach (ManagementObject device in collection)
-                    {
-                        try
+                        devices.Add(new HardwareDevice
                         {
-                            string name = device["Name"]?.ToString();
-                            string deviceId = device["DeviceID"]?.ToString();
-
-                            // Skip devices without proper identification
-                            if (string.IsNullOrEmpty(name) || string.IsNullOrEmpty(deviceId))
-                                continue;
-
-                            string classGuid = device["ClassGuid"]?.ToString();
-                            string status = device["Status"]?.ToString();
-                            string manufacturer = device["Manufacturer"]?.ToString();
-                            string deviceClass = device["PNPClass"]?.ToString();
-                            string locationInfo = device["LocationInformation"]?.ToString();
-
-                            // Get hardware IDs
-                            string hardwareId = "";
-                            var hwIds = device["HardwareID"] as string[];
-                            if (hwIds != null && hwIds.Length > 0)
-                                hardwareId = hwIds[0];
-
-                            devices.Add(new HardwareDevice
-                            {
-                                Name = name,
-                                DeviceId = deviceId,
-                                ClassGuid = classGuid ?? "",
-                                IsEnabled = status == "OK",
-                                Manufacturer = manufacturer ?? "Unknown",
-                                DeviceClass = deviceClass ?? "",
-                                LocationInfo = locationInfo ?? "",
-                                HardwareIds = hardwareId
-                            });
-                        }
-                        catch (Exception ex)
-                        {
-                            // Log individual device errors but continue
-                            System.Diagnostics.Debug.WriteLine($"Error processing device: {ex.Message}");
-                        }
-                        finally
-                        {
-                            device?.Dispose();
-                        }
+                            Name = name,
+                            DeviceId = instanceId,
+                            ClassGuid = deviceInfoData.ClassGuid.ToString(),
+                            IsEnabled = isEnabled
+                        });
                     }
 
-                    collection?.Dispose();
+                    index++;
                 }
             }
-            catch (UnauthorizedAccessException ex)
+            finally
             {
-                throw new Exception("Access denied. Please ensure the application is running as Administrator.", ex);
-            }
-            catch (Exception ex)
-            {
-                throw new Exception($"Error retrieving devices: {ex.Message}", ex);
+                SetupDiDestroyDeviceInfoList(deviceInfoSet);
             }
 
-            return devices.OrderBy(d => d.Name).ThenBy(d => d.Manufacturer).ToList();
+            return devices.OrderBy(d => d.Name).ToList();
+        }
+
+        public static bool GetDeviceStatus(string deviceId)
+        {
+            IntPtr deviceInfoSet = OpenAllDevices();
+            if (deviceInfoSet == new IntPtr(-1)) return false;
+
+            try
+            {
+                var deviceInfoData = new SP_DEVINFO_DATA();
+                deviceInfoData.cbSize = (uint)Marshal.SizeOf(deviceInfoData);
+                uint index = 0;
+
+                while (SetupDiEnumDeviceInfo(deviceInfoSet, index, ref deviceInfoData))
+                {
+                    string id = GetDeviceInstanceId(deviceInfoSet, ref deviceInfoData);
+                    if (string.Equals(id, deviceId, StringComparison.OrdinalIgnoreCase))
+                        return GetDeviceEnabledStatus(deviceInfoSet, ref deviceInfoData);
+                    index++;
+                }
+            }
+            finally
+            {
+                SetupDiDestroyDeviceInfoList(deviceInfoSet);
+            }
+
+            return false;
         }
 
         public static bool ToggleDevice(string deviceId, bool enable)
         {
             try
             {
-                ProcessStartInfo psi = new ProcessStartInfo
+                string pnpUtilPath = GetPnpUtilPath();
+
+                var psi = new ProcessStartInfo
                 {
-                    FileName = "pnputil",
-                    Arguments = enable ? $"/enable-device \"{deviceId}\"" : $"/disable-device \"{deviceId}\"",
-                    Verb = "runas",
-                    UseShellExecute = true,
+                    FileName = pnpUtilPath,
+                    Arguments = enable
+                                                ? $"/enable-device \"{deviceId}\""
+                                                : $"/disable-device \"{deviceId}\"",
+                    UseShellExecute = false,
                     CreateNoWindow = true,
-                    WindowStyle = ProcessWindowStyle.Hidden
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true
                 };
 
-                using (Process process = Process.Start(psi))
+                using (var process = Process.Start(psi))
                 {
                     process?.WaitForExit();
                     return process?.ExitCode == 0;
@@ -253,29 +284,25 @@ namespace HardwareToggle
             }
             catch (Exception ex)
             {
-                MessageBox.Show($"Error toggling device: {ex.Message}\n\nMake sure you run this application as Administrator.",
+                MessageBox.Show(
+                    $"Error toggling device: {ex.Message}\n\nMake sure you run this application as Administrator.",
                     "Error", MessageBoxButtons.OK, MessageBoxIcon.Error);
                 return false;
             }
         }
 
-        public static bool GetDeviceStatus(string deviceId)
+        private static string GetPnpUtilPath()
         {
-            try
-            {
-                using (var searcher = new ManagementObjectSearcher(
-                    $"SELECT * FROM Win32_PnPEntity WHERE DeviceID = '{deviceId.Replace("\\", "\\\\")}'"))
-                {
-                    foreach (ManagementObject device in searcher.Get())
-                    {
-                        string status = device["Status"]?.ToString();
-                        return status == "OK";
-                    }
-                }
-            }
-            catch { }
+            string winDir = Environment.GetFolderPath(Environment.SpecialFolder.Windows);
 
-            return false;
+            string system32Path = System.IO.Path.Combine(winDir, "System32", "pnputil.exe");
+            if (System.IO.File.Exists(system32Path)) return system32Path;
+
+            // Bypass WOW64 redirection for 32-bit processes
+            string sysnativePath = System.IO.Path.Combine(winDir, "Sysnative", "pnputil.exe");
+            if (System.IO.File.Exists(sysnativePath)) return sysnativePath;
+
+            return "pnputil.exe";
         }
     }
 
@@ -292,23 +319,19 @@ namespace HardwareToggle
         public const uint MOD_SHIFT = 0x0004;
         public const uint MOD_WIN = 0x0008;
 
-        private IntPtr _windowHandle;
-        private int _currentId = 1;
+        private readonly IntPtr _windowHandle;
+        private readonly int _id = 1;
 
         public HotkeyManager(IntPtr windowHandle)
         {
             _windowHandle = windowHandle;
         }
 
-        public bool Register(uint modifiers, Keys key)
-        {
-            return RegisterHotKey(_windowHandle, _currentId, modifiers, (uint)key);
-        }
+        public bool Register(uint modifiers, Keys key) =>
+            RegisterHotKey(_windowHandle, _id, modifiers, (uint)key);
 
-        public void Unregister()
-        {
-            UnregisterHotKey(_windowHandle, _currentId);
-        }
+        public void Unregister() =>
+            UnregisterHotKey(_windowHandle, _id);
 
         public static string GetModifierString(uint modifiers)
         {
@@ -334,16 +357,11 @@ namespace HardwareToggle
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == WM_HOTKEY)
-            {
                 HotkeyPressed?.Invoke(this, EventArgs.Empty);
-            }
             base.WndProc(ref m);
         }
 
-        public void Dispose()
-        {
-            DestroyHandle();
-        }
+        public void Dispose() => DestroyHandle();
     }
 
     public class PreferencesForm : Form
@@ -357,257 +375,127 @@ namespace HardwareToggle
         private Button refreshButton;
         private Button selectAllButton;
         private Button selectNoneButton;
-        private Button viewDetailsButton;
         private Label statusLabel;
-        private TextBox searchBox;
-        private List<HardwareDevice> allDevices;
-        private List<HardwareDevice> pendingSelectedDevices;
+        private List<HardwareDevice> devices;
+        private bool isLoadingSettings;
+        private System.Threading.Timer statusUpdateTimer;
 
         public List<HardwareDevice> SelectedDevices { get; private set; }
         public bool UseHotkey { get; private set; }
         public uint HotkeyModifiers { get; private set; }
         public Keys HotkeyKey { get; private set; }
 
-        public PreferencesForm(List<HardwareDevice> currentDevices, bool useHotkey, uint modifiers, Keys key)
+        public PreferencesForm(List<HardwareDevice> currentDevices,
+            bool useHotkey, uint modifiers, Keys key)
         {
-            pendingSelectedDevices = currentDevices;
             InitializeComponents();
-            LoadHotkeySettings(useHotkey, modifiers, key);
-            this.Load += PreferencesForm_Load;
-        }
-
-        private void PreferencesForm_Load(object sender, EventArgs e)
-        {
-            LoadDevicesAsync();
-        }
-
-        private async void LoadDevicesAsync()
-        {
-            statusLabel.Text = "Loading devices...";
-            statusLabel.ForeColor = Color.Blue;
-            deviceListBox.Enabled = false;
-            refreshButton.Enabled = false;
-            saveButton.Enabled = false;
-            searchBox.Enabled = false;
-            selectAllButton.Enabled = false;
-            selectNoneButton.Enabled = false;
-            viewDetailsButton.Enabled = false;
-
-            try
-            {
-                // Run the device enumeration on a background thread
-                allDevices = await System.Threading.Tasks.Task.Run(() =>
-                {
-                    return DeviceManager.GetAllDevices();
-                });
-
-                if (allDevices == null || allDevices.Count == 0)
-                {
-                    statusLabel.Text = "No devices found - WMI may not be accessible";
-                    statusLabel.ForeColor = Color.Orange;
-
-                    MessageBox.Show(
-                        "No devices were found. This can happen if:\n\n" +
-                        "1. The application is not running as Administrator\n" +
-                        "2. WMI service is not running\n" +
-                        "3. Windows Management Instrumentation is disabled\n\n" +
-                        "Please try:\n" +
-                        "• Restarting the application as Administrator\n" +
-                        "• Running 'services.msc' and ensuring 'Windows Management Instrumentation' is running\n" +
-                        "• Checking Windows Event Viewer for WMI errors",
-                        "No Devices Found",
-                        MessageBoxButtons.OK,
-                        MessageBoxIcon.Warning);
-                    return;
-                }
-
-                FilterDevices();
-
-                // Check the previously selected devices
-                if (pendingSelectedDevices != null && pendingSelectedDevices.Count > 0)
-                {
-                    for (int i = 0; i < deviceListBox.Items.Count; i++)
-                    {
-                        if (deviceListBox.Items[i] is HardwareDevice device)
-                        {
-                            if (pendingSelectedDevices.Any(d => d.DeviceId == device.DeviceId))
-                            {
-                                deviceListBox.SetItemChecked(i, true);
-                            }
-                        }
-                    }
-                }
-
-                statusLabel.Text = $"Loaded {allDevices.Count} devices";
-                statusLabel.ForeColor = Color.Green;
-            }
-            catch (Exception ex)
-            {
-                statusLabel.Text = "Error loading devices";
-                statusLabel.ForeColor = Color.Red;
-
-                string errorDetails = ex.InnerException != null
-                    ? $"{ex.Message}\n\nDetails: {ex.InnerException.Message}"
-                    : ex.Message;
-
-                MessageBox.Show(
-                    $"Error loading devices:\n\n{errorDetails}\n\n" +
-                    "Troubleshooting steps:\n" +
-                    "1. Ensure you're running as Administrator\n" +
-                    "2. Check if WMI service is running (services.msc)\n" +
-                    "3. Try running 'winmgmt /verifyrepository' in admin command prompt\n" +
-                    "4. Check Windows Event Viewer for WMI errors",
-                    "Error",
-                    MessageBoxButtons.OK,
-                    MessageBoxIcon.Error);
-
-                allDevices = new List<HardwareDevice>();
-            }
-            finally
-            {
-                deviceListBox.Enabled = true;
-                refreshButton.Enabled = true;
-                saveButton.Enabled = true;
-                searchBox.Enabled = true;
-                selectAllButton.Enabled = true;
-                selectNoneButton.Enabled = true;
-                viewDetailsButton.Enabled = true;
-            }
+            LoadDevices();
+            LoadCurrentSettings(currentDevices, useHotkey, modifiers, key);
         }
 
         private void InitializeComponents()
         {
-            this.Text = "Hardware Toggle - Preferences";
-            this.Size = new Size(700, 550);
-            this.StartPosition = FormStartPosition.CenterScreen;
-            this.FormBorderStyle = FormBorderStyle.Sizable;
-            this.MinimumSize = new Size(700, 550);
+            Text = "Hardware Toggle - Preferences";
+            Size = new Size(620, 520);
+            StartPosition = FormStartPosition.CenterScreen;
+            FormBorderStyle = FormBorderStyle.Sizable;
+            MinimumSize = new Size(620, 520);
 
             var deviceLabel = new Label
             {
-                Text = "Select Hardware Device(s):",
+                Text = "Select Hardware Devices (check to toggle):",
                 Location = new Point(20, 20),
-                Size = new Size(660, 20)
+                Size = new Size(560, 20)
             };
-
-            searchBox = new TextBox
-            {
-                Location = new Point(20, 45),
-                Size = new Size(560, 25),
-                PlaceholderText = "Search devices..."
-            };
-            searchBox.TextChanged += SearchBox_TextChanged;
-
-            refreshButton = new Button
-            {
-                Text = "Refresh",
-                Location = new Point(590, 43),
-                Size = new Size(80, 27)
-            };
-            refreshButton.Click += (s, e) => LoadDevicesAsync();
 
             deviceListBox = new CheckedListBox
             {
-                Location = new Point(20, 75),
-                Size = new Size(650, 200),
+                Location = new Point(20, 45),
+                Size = new Size(560, 210),
                 CheckOnClick = true,
-                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right | AnchorStyles.Bottom
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
             };
-            deviceListBox.SelectedIndexChanged += DeviceListBox_SelectedIndexChanged;
-
-            var buttonPanel = new Panel
-            {
-                Location = new Point(20, 280),
-                Size = new Size(650, 30),
-                Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right
-            };
+            deviceListBox.ItemCheck += DeviceListBox_ItemCheck;
 
             selectAllButton = new Button
             {
                 Text = "Select All",
-                Location = new Point(0, 0),
-                Size = new Size(90, 27)
+                Location = new Point(20, 262),
+                Size = new Size(90, 25)
             };
-            selectAllButton.Click += (s, e) => SetAllItems(true);
+            selectAllButton.Click += (s, e) => SetAllDevices(true);
 
             selectNoneButton = new Button
             {
                 Text = "Select None",
-                Location = new Point(100, 0),
-                Size = new Size(90, 27)
+                Location = new Point(118, 262),
+                Size = new Size(90, 25)
             };
-            selectNoneButton.Click += (s, e) => SetAllItems(false);
+            selectNoneButton.Click += (s, e) => SetAllDevices(false);
 
-            viewDetailsButton = new Button
+            refreshButton = new Button
             {
-                Text = "View Details",
-                Location = new Point(200, 0),
-                Size = new Size(100, 27)
+                Text = "Refresh List",
+                Location = new Point(216, 262),
+                Size = new Size(90, 25)
             };
-            viewDetailsButton.Click += ViewDetailsButton_Click;
-
-            buttonPanel.Controls.AddRange(new Control[] { selectAllButton, selectNoneButton, viewDetailsButton });
+            refreshButton.Click += RefreshButton_Click;
 
             statusLabel = new Label
             {
-                Location = new Point(20, 315),
-                Size = new Size(650, 20),
+                Location = new Point(20, 297),
+                Size = new Size(560, 40),
                 ForeColor = Color.Gray,
-                Anchor = AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
             };
 
             enableHotkeyCheckBox = new CheckBox
             {
-                Text = "Enable Hotkey (toggles all selected devices)",
-                Location = new Point(20, 345),
-                Size = new Size(300, 20),
-                Anchor = AnchorStyles.Bottom | AnchorStyles.Left
+                Text = "Enable Hotkey",
+                Location = new Point(20, 347),
+                Size = new Size(120, 20)
             };
             enableHotkeyCheckBox.CheckedChanged += (s, e) => UpdateHotkeyControls();
 
             var modifierLabel = new Label
             {
                 Text = "Modifier:",
-                Location = new Point(40, 375),
-                Size = new Size(80, 20),
-                Anchor = AnchorStyles.Bottom | AnchorStyles.Left
+                Location = new Point(40, 377),
+                Size = new Size(75, 20)
             };
 
             modifierComboBox = new ComboBox
             {
-                Location = new Point(120, 372),
-                Size = new Size(120, 25),
-                DropDownStyle = ComboBoxStyle.DropDownList,
-                Anchor = AnchorStyles.Bottom | AnchorStyles.Left
+                Location = new Point(118, 374),
+                Size = new Size(130, 25),
+                DropDownStyle = ComboBoxStyle.DropDownList
             };
-            modifierComboBox.Items.AddRange(new[] { "Ctrl", "Alt", "Shift", "Ctrl+Alt", "Ctrl+Shift", "Alt+Shift" });
+            modifierComboBox.Items.AddRange(new[]
+                { "Ctrl", "Alt", "Shift", "Ctrl+Alt", "Ctrl+Shift", "Alt+Shift" });
 
             var keyLabel = new Label
             {
                 Text = "Key:",
-                Location = new Point(260, 375),
-                Size = new Size(40, 20),
-                Anchor = AnchorStyles.Bottom | AnchorStyles.Left
+                Location = new Point(265, 377),
+                Size = new Size(40, 20)
             };
 
             keyComboBox = new ComboBox
             {
-                Location = new Point(300, 372),
+                Location = new Point(305, 374),
                 Size = new Size(160, 25),
-                DropDownStyle = ComboBoxStyle.DropDownList,
-                Anchor = AnchorStyles.Bottom | AnchorStyles.Left
+                DropDownStyle = ComboBoxStyle.DropDownList
             };
 
             for (int i = (int)Keys.F1; i <= (int)Keys.F12; i++)
                 keyComboBox.Items.Add(((Keys)i).ToString());
-
             for (char c = 'A'; c <= 'Z'; c++)
                 keyComboBox.Items.Add(c.ToString());
 
             saveButton = new Button
             {
                 Text = "Save",
-                Location = new Point(480, 420),
+                Location = new Point(390, 430),
                 Size = new Size(90, 30),
                 Anchor = AnchorStyles.Bottom | AnchorStyles.Right
             };
@@ -616,97 +504,120 @@ namespace HardwareToggle
             cancelButton = new Button
             {
                 Text = "Cancel",
-                Location = new Point(580, 420),
+                Location = new Point(490, 430),
                 Size = new Size(90, 30),
                 Anchor = AnchorStyles.Bottom | AnchorStyles.Right
             };
             cancelButton.Click += (s, e) => { DialogResult = DialogResult.Cancel; Close(); };
 
-            this.Controls.AddRange(new Control[] {
-                deviceLabel, searchBox, refreshButton, deviceListBox, buttonPanel, statusLabel,
-                enableHotkeyCheckBox, modifierLabel, modifierComboBox,
+            Controls.AddRange(new Control[]
+            {
+                deviceLabel, deviceListBox, selectAllButton, selectNoneButton, refreshButton,
+                statusLabel, enableHotkeyCheckBox, modifierLabel, modifierComboBox,
                 keyLabel, keyComboBox, saveButton, cancelButton
             });
         }
 
-        private void SearchBox_TextChanged(object sender, EventArgs e)
+        private void SetAllDevices(bool check)
         {
-            FilterDevices();
+            isLoadingSettings = true;
+            for (int i = 0; i < deviceListBox.Items.Count; i++)
+                deviceListBox.SetItemChecked(i, check);
+            isLoadingSettings = false;
+            UpdateStatusLabel();
         }
 
-        private void FilterDevices()
+        private void LoadDevices()
         {
-            if (allDevices == null)
+            deviceListBox.Items.Clear();
+            statusLabel.Text = "Loading devices...";
+            statusLabel.ForeColor = Color.Gray;
+            Cursor = Cursors.WaitCursor;
+            Application.DoEvents();
+
+            devices = DeviceManager.GetAllDevices();
+            foreach (var device in devices)
+                deviceListBox.Items.Add(device);
+
+            Cursor = Cursors.Default;
+            statusLabel.Text = $"Found {devices.Count} devices. Select devices to toggle.";
+        }
+
+        private void RefreshButton_Click(object sender, EventArgs e)
+        {
+            var previouslySelected = new HashSet<string>();
+            foreach (int index in deviceListBox.CheckedIndices)
             {
-                statusLabel.Text = "No devices loaded";
-                return;
+                if (deviceListBox.Items[index] is HardwareDevice device)
+                    previouslySelected.Add(device.DeviceId);
             }
 
-            string searchText = searchBox.Text?.ToLower() ?? "";
-            deviceListBox.Items.Clear();
+            LoadDevices();
 
-            var filteredDevices = string.IsNullOrWhiteSpace(searchText)
-                ? allDevices
-                : allDevices.Where(d =>
-                    (d.Name?.ToLower().Contains(searchText) ?? false) ||
-                    (d.Manufacturer?.ToLower().Contains(searchText) ?? false) ||
-                    (d.DeviceClass?.ToLower().Contains(searchText) ?? false) ||
-                    (d.LocationInfo?.ToLower().Contains(searchText) ?? false) ||
-                    (d.HardwareIds?.ToLower().Contains(searchText) ?? false)
-                ).ToList();
-
-            deviceListBox.Items.AddRange(filteredDevices.ToArray());
-            statusLabel.Text = $"Showing {filteredDevices.Count} of {allDevices.Count} devices";
-        }
-
-        private void SetAllItems(bool check)
-        {
+            isLoadingSettings = true;
             for (int i = 0; i < deviceListBox.Items.Count; i++)
             {
-                deviceListBox.SetItemChecked(i, check);
+                if (deviceListBox.Items[i] is HardwareDevice device &&
+                    previouslySelected.Contains(device.DeviceId))
+                    deviceListBox.SetItemChecked(i, true);
             }
+            isLoadingSettings = false;
+            UpdateStatusLabel();
         }
 
-        private void ViewDetailsButton_Click(object sender, EventArgs e)
+        private void DeviceListBox_ItemCheck(object sender, ItemCheckEventArgs e)
         {
-            if (deviceListBox.SelectedItem is HardwareDevice device)
+            if (isLoadingSettings) return;
+
+            statusUpdateTimer?.Dispose();
+            statusUpdateTimer = new System.Threading.Timer(_ =>
             {
-                MessageBox.Show(device.GetDetailedInfo(), "Device Details",
-                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                if (IsHandleCreated && !IsDisposed)
+                    BeginInvoke(new Action(UpdateStatusLabel));
+            }, null, 200, System.Threading.Timeout.Infinite);
+        }
+
+        private void UpdateStatusLabel()
+        {
+            int count = deviceListBox.CheckedItems.Count;
+            if (count == 0)
+            {
+                statusLabel.Text = "No devices selected. Select at least one device to toggle.";
+                statusLabel.ForeColor = Color.Gray;
             }
             else
             {
-                MessageBox.Show("Please select a device to view details.", "No Selection",
-                    MessageBoxButtons.OK, MessageBoxIcon.Information);
+                statusLabel.Text = $"{count} device(s) selected.";
+                statusLabel.ForeColor = Color.Green;
             }
         }
 
-        private void DeviceListBox_SelectedIndexChanged(object sender, EventArgs e)
+        private void LoadCurrentSettings(List<HardwareDevice> currentDevices,
+            bool useHotkey, uint modifiers, Keys key)
         {
-            if (deviceListBox.SelectedItem is HardwareDevice device)
+            isLoadingSettings = true;
+
+            if (currentDevices?.Count > 0)
             {
-                bool isEnabled = DeviceManager.GetDeviceStatus(device.DeviceId);
-                statusLabel.Text = $"Selected: {device.Name} - Status: {(isEnabled ? "Enabled" : "Disabled")}";
-                statusLabel.ForeColor = isEnabled ? Color.Green : Color.Red;
+                var deviceIds = new HashSet<string>(currentDevices.Select(d => d.DeviceId));
+                for (int i = 0; i < deviceListBox.Items.Count; i++)
+                {
+                    if (deviceListBox.Items[i] is HardwareDevice device &&
+                        deviceIds.Contains(device.DeviceId))
+                        deviceListBox.SetItemChecked(i, true);
+                }
             }
-        }
 
-        private void LoadHotkeySettings(bool useHotkey, uint modifiers, Keys key)
-        {
+            isLoadingSettings = false;
+
             enableHotkeyCheckBox.Checked = useHotkey;
 
-            if ((modifiers & HotkeyManager.MOD_CONTROL) != 0 && (modifiers & HotkeyManager.MOD_ALT) != 0)
-                modifierComboBox.SelectedIndex = 3;
-            else if ((modifiers & HotkeyManager.MOD_CONTROL) != 0 && (modifiers & HotkeyManager.MOD_SHIFT) != 0)
-                modifierComboBox.SelectedIndex = 4;
-            else if ((modifiers & HotkeyManager.MOD_ALT) != 0 && (modifiers & HotkeyManager.MOD_SHIFT) != 0)
-                modifierComboBox.SelectedIndex = 5;
-            else if ((modifiers & HotkeyManager.MOD_CONTROL) != 0)
-                modifierComboBox.SelectedIndex = 0;
-            else if ((modifiers & HotkeyManager.MOD_ALT) != 0)
-                modifierComboBox.SelectedIndex = 1;
-            else if ((modifiers & HotkeyManager.MOD_SHIFT) != 0)
-                modifierComboBox.SelectedIndex = 2;
+            if ((modifiers & HotkeyManager.MOD_CONTROL) != 0 && (modifiers & HotkeyManager.MOD_ALT) != 0) modifierComboBox.SelectedIndex = 3;
+            else if ((modifiers & HotkeyManager.MOD_CONTROL) != 0 && (modifiers & HotkeyManager.MOD_SHIFT) != 0) modifierComboBox.SelectedIndex = 4;
+            else if ((modifiers & HotkeyManager.MOD_ALT) != 0 && (modifiers & HotkeyManager.MOD_SHIFT) != 0) modifierComboBox.SelectedIndex = 5;
+            else if ((modifiers & HotkeyManager.MOD_CONTROL) != 0) modifierComboBox.SelectedIndex = 0;
+            else if ((modifiers & HotkeyManager.MOD_ALT) != 0) modifierComboBox.SelectedIndex = 1;
+            else if ((modifiers & HotkeyManager.MOD_SHIFT) != 0) modifierComboBox.SelectedIndex = 2;
 
             string keyString = key.ToString();
             for (int i = 0; i < keyComboBox.Items.Count; i++)
@@ -719,6 +630,7 @@ namespace HardwareToggle
             }
 
             UpdateHotkeyControls();
+            UpdateStatusLabel();
         }
 
         private void UpdateHotkeyControls()
@@ -746,9 +658,9 @@ namespace HardwareToggle
             }
 
             SelectedDevices = new List<HardwareDevice>();
-            foreach (var item in deviceListBox.CheckedItems)
+            foreach (int index in deviceListBox.CheckedIndices)
             {
-                if (item is HardwareDevice device)
+                if (deviceListBox.Items[index] is HardwareDevice device)
                     SelectedDevices.Add(device);
             }
 
@@ -766,12 +678,10 @@ namespace HardwareToggle
                     case 5: HotkeyModifiers = HotkeyManager.MOD_ALT | HotkeyManager.MOD_SHIFT; break;
                 }
 
-                string keyString = keyComboBox.SelectedItem.ToString();
-                HotkeyKey = (Keys)Enum.Parse(typeof(Keys), keyString);
+                HotkeyKey = (Keys)Enum.Parse(typeof(Keys), keyComboBox.SelectedItem.ToString());
             }
 
             SaveToRegistry();
-
             DialogResult = DialogResult.OK;
             Close();
         }
@@ -782,14 +692,8 @@ namespace HardwareToggle
             {
                 using (var key = Registry.CurrentUser.CreateSubKey(@"Software\HardwareToggle"))
                 {
-                    key.SetValue("DeviceCount", SelectedDevices.Count);
-
-                    for (int i = 0; i < SelectedDevices.Count; i++)
-                    {
-                        key.SetValue($"DeviceId_{i}", SelectedDevices[i].DeviceId);
-                        key.SetValue($"DeviceName_{i}", SelectedDevices[i].Name);
-                    }
-
+                    key.SetValue("DeviceIds", string.Join("|", SelectedDevices.Select(d => d.DeviceId)));
+                    key.SetValue("DeviceNames", string.Join("|", SelectedDevices.Select(d => d.Name)));
                     key.SetValue("UseHotkey", UseHotkey ? 1 : 0);
                     key.SetValue("HotkeyModifiers", HotkeyModifiers);
                     key.SetValue("HotkeyKey", (int)HotkeyKey);
@@ -801,12 +705,19 @@ namespace HardwareToggle
                     MessageBoxButtons.OK, MessageBoxIcon.Error);
             }
         }
+
+        protected override void Dispose(bool disposing)
+        {
+            if (disposing)
+                statusUpdateTimer?.Dispose();
+            base.Dispose(disposing);
+        }
     }
 
     public class HardwareToggleApp : ApplicationContext
     {
         private NotifyIcon trayIcon;
-        private List<HardwareDevice> selectedDevices;
+        private List<HardwareDevice> selectedDevices = new List<HardwareDevice>();
         private bool useHotkey;
         private uint hotkeyModifiers;
         private Keys hotkeyKey;
@@ -814,9 +725,15 @@ namespace HardwareToggle
         private HotkeyManager hotkeyManager;
         private System.Windows.Forms.Timer statusTimer;
 
+        // Invisible form needed so BeginInvoke has a handle to marshal back to UI thread
+        private Form _invokeForm;
+
         public HardwareToggleApp()
         {
-            selectedDevices = new List<HardwareDevice>();
+            _invokeForm = new Form { ShowInTaskbar = false, WindowState = FormWindowState.Minimized };
+            _invokeForm.Show();
+            _invokeForm.Hide();
+
             LoadPreferences();
             InitializeTrayIcon();
             InitializeHotkey();
@@ -829,30 +746,29 @@ namespace HardwareToggle
             {
                 using (var key = Registry.CurrentUser.OpenSubKey(@"Software\HardwareToggle"))
                 {
-                    if (key != null)
+                    if (key == null) return;
+
+                    string deviceIds = key.GetValue("DeviceIds") as string;
+                    string deviceNames = key.GetValue("DeviceNames") as string;
+
+                    if (!string.IsNullOrEmpty(deviceIds) && !string.IsNullOrEmpty(deviceNames))
                     {
-                        int deviceCount = (int)key.GetValue("DeviceCount", 0);
+                        var ids = deviceIds.Split('|');
+                        var names = deviceNames.Split('|');
 
-                        selectedDevices.Clear();
-                        for (int i = 0; i < deviceCount; i++)
+                        for (int i = 0; i < Math.Min(ids.Length, names.Length); i++)
                         {
-                            string deviceId = key.GetValue($"DeviceId_{i}") as string;
-                            string deviceName = key.GetValue($"DeviceName_{i}") as string;
-
-                            if (!string.IsNullOrEmpty(deviceId))
+                            selectedDevices.Add(new HardwareDevice
                             {
-                                selectedDevices.Add(new HardwareDevice
-                                {
-                                    DeviceId = deviceId,
-                                    Name = deviceName
-                                });
-                            }
+                                DeviceId = ids[i],
+                                Name = names[i]
+                            });
                         }
-
-                        useHotkey = (int)key.GetValue("UseHotkey", 0) == 1;
-                        hotkeyModifiers = (uint)(int)key.GetValue("HotkeyModifiers", 0);
-                        hotkeyKey = (Keys)(int)key.GetValue("HotkeyKey", 0);
                     }
+
+                    useHotkey = (int)key.GetValue("UseHotkey", 0) == 1;
+                    hotkeyModifiers = (uint)(int)key.GetValue("HotkeyModifiers", 0);
+                    hotkeyKey = (Keys)(int)key.GetValue("HotkeyKey", 0);
                 }
             }
             catch { }
@@ -867,8 +783,6 @@ namespace HardwareToggle
                 Text = "Hardware Toggle"
             };
 
-            UpdateTrayIcon();
-
             var contextMenu = new ContextMenuStrip();
             contextMenu.Items.Add("Toggle Devices", null, ToggleDevices_Click);
             contextMenu.Items.Add("Refresh Status", null, RefreshStatus_Click);
@@ -879,66 +793,82 @@ namespace HardwareToggle
 
             trayIcon.ContextMenuStrip = contextMenu;
             trayIcon.DoubleClick += ToggleDevices_Click;
+
+            UpdateTrayIconAsync();
         }
 
         private void InitializeHotkey()
         {
-            if (useHotkey && selectedDevices.Count > 0)
-            {
-                hotkeyWindow = new HotkeyMessageWindow();
-                hotkeyManager = new HotkeyManager(hotkeyWindow.Handle);
+            if (!useHotkey || selectedDevices.Count == 0) return;
 
-                if (hotkeyManager.Register(hotkeyModifiers, hotkeyKey))
-                {
-                    hotkeyWindow.HotkeyPressed += (s, e) => ToggleDevices();
-                }
-                else
-                {
-                    MessageBox.Show("Failed to register hotkey. It may be in use by another application.",
-                        "Hotkey Error", MessageBoxButtons.OK, MessageBoxIcon.Warning);
-                }
-            }
+            hotkeyWindow = new HotkeyMessageWindow();
+            hotkeyManager = new HotkeyManager(hotkeyWindow.Handle);
+
+            if (hotkeyManager.Register(hotkeyModifiers, hotkeyKey))
+                hotkeyWindow.HotkeyPressed += (s, e) => ToggleDevices();
+            else
+                MessageBox.Show("Failed to register hotkey. It may be in use by another application.",
+                    "Hotkey Error", MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }
 
         private void InitializeStatusTimer()
         {
-            statusTimer = new System.Windows.Forms.Timer
-            {
-                Interval = 5000
-            };
-            statusTimer.Tick += (s, e) => UpdateTrayIcon();
+            statusTimer = new System.Windows.Forms.Timer { Interval = 10000 };
+            statusTimer.Tick += (s, e) => UpdateTrayIconAsync();
             statusTimer.Start();
         }
 
-        private void UpdateTrayIcon()
+        // Runs the WMI/SetupAPI status check on a background thread,
+        // then marshals UI updates back to the main thread.
+        private void UpdateTrayIconAsync()
         {
-            if (selectedDevices.Count > 0)
+            System.Threading.ThreadPool.QueueUserWorkItem(_ =>
             {
-                int enabledCount = 0;
+                if (selectedDevices.Count == 0)
+                {
+                    SafeInvoke(() =>
+                    {
+                        trayIcon.Text = "Hardware Toggle\nNo devices selected";
+                        trayIcon.Icon = SystemIcons.Application;
+                    });
+                    return;
+                }
+
+                int enabledCount = 0, disabledCount = 0;
                 foreach (var device in selectedDevices)
                 {
                     bool isEnabled = DeviceManager.GetDeviceStatus(device.DeviceId);
                     device.IsEnabled = isEnabled;
-                    if (isEnabled) enabledCount++;
+                    if (isEnabled) enabledCount++; else disabledCount++;
                 }
 
-                string deviceInfo = selectedDevices.Count == 1
-                    ? selectedDevices[0].Name
-                    : $"{selectedDevices.Count} devices";
+                SafeInvoke(() =>
+                {
+                    string deviceInfo = selectedDevices.Count == 1
+                        ? selectedDevices[0].Name
+                        : $"{selectedDevices.Count} devices";
 
-                string status = $"{enabledCount}/{selectedDevices.Count} enabled";
-                string hotkey = useHotkey ? $"\nHotkey: {HotkeyManager.GetModifierString(hotkeyModifiers)}+{hotkeyKey}" : "";
+                    string hotkey = useHotkey
+                        ? $"\nHotkey: {HotkeyManager.GetModifierString(hotkeyModifiers)}+{hotkeyKey}"
+                        : "";
 
-                trayIcon.Text = $"{deviceInfo}\n{status}{hotkey}";
+                    // NotifyIcon.Text has a 63-char limit
+                    string text = $"{deviceInfo}\n{enabledCount} enabled, {disabledCount} disabled{hotkey}";
+                    trayIcon.Text = text.Length > 63 ? text.Substring(0, 63) : text;
 
-                trayIcon.Icon = enabledCount == selectedDevices.Count ? SystemIcons.Information :
-                                enabledCount == 0 ? SystemIcons.Warning :
-                                SystemIcons.Shield;
-            }
-            else
+                    trayIcon.Icon = disabledCount == 0 ? SystemIcons.Information :
+                                   enabledCount == 0 ? SystemIcons.Warning :
+                                                        SystemIcons.Shield;
+                });
+            });
+        }
+
+        private void SafeInvoke(Action action)
+        {
+            if (_invokeForm.IsHandleCreated && !_invokeForm.IsDisposed)
             {
-                trayIcon.Text = "Hardware Toggle\nNo devices selected";
-                trayIcon.Icon = SystemIcons.Application;
+                try { _invokeForm.BeginInvoke(action); }
+                catch { }
             }
         }
 
@@ -946,54 +876,56 @@ namespace HardwareToggle
         {
             if (selectedDevices.Count == 0)
             {
-                MessageBox.Show("Please select device(s) in Preferences first.",
-                    "No Device Selected", MessageBoxButtons.OK, MessageBoxIcon.Information);
+                MessageBox.Show("Please select devices in Preferences first.",
+                    "No Devices Selected", MessageBoxButtons.OK, MessageBoxIcon.Information);
                 Preferences_Click(null, null);
                 return;
             }
 
-            int enabledCount = selectedDevices.Count(d => DeviceManager.GetDeviceStatus(d.DeviceId));
-            bool shouldEnable = enabledCount < (selectedDevices.Count / 2.0);
-
-            int successCount = 0;
-            int failCount = 0;
+            int successCount = 0, failCount = 0;
+            var results = new List<string>();
 
             foreach (var device in selectedDevices)
             {
-                if (DeviceManager.ToggleDevice(device.DeviceId, shouldEnable))
+                bool currentStatus = DeviceManager.GetDeviceStatus(device.DeviceId);
+                bool newStatus = !currentStatus;
+
+                if (DeviceManager.ToggleDevice(device.DeviceId, newStatus))
+                {
                     successCount++;
+                    results.Add($"✓ {device.Name}: {(newStatus ? "Enabled" : "Disabled")}");
+                }
                 else
+                {
                     failCount++;
+                    results.Add($"✗ {device.Name}: Failed");
+                }
+
+                System.Threading.Thread.Sleep(300);
             }
 
-            System.Threading.Thread.Sleep(1000);
-            UpdateTrayIcon();
+            UpdateTrayIconAsync();
 
-            string message = $"{successCount} device(s) {(shouldEnable ? "enabled" : "disabled")}";
-            if (failCount > 0)
-                message += $"\n{failCount} device(s) failed";
+            string message = selectedDevices.Count == 1
+                ? results[0]
+                : $"Toggled {successCount} device(s) successfully" +
+                  (failCount > 0 ? $", {failCount} failed" : "");
 
-            trayIcon.ShowBalloonTip(2000,
-                "Devices Toggled",
-                message,
+            trayIcon.ShowBalloonTip(3000, "Devices Toggled", message,
                 failCount > 0 ? ToolTipIcon.Warning : ToolTipIcon.Info);
         }
 
-        private void ToggleDevices_Click(object sender, EventArgs e)
-        {
-            ToggleDevices();
-        }
+        private void ToggleDevices_Click(object sender, EventArgs e) => ToggleDevices();
 
         private void RefreshStatus_Click(object sender, EventArgs e)
         {
-            UpdateTrayIcon();
+            UpdateTrayIconAsync();
             trayIcon.ShowBalloonTip(1000, "Status Refreshed", "Device status updated", ToolTipIcon.Info);
         }
 
         private void Preferences_Click(object sender, EventArgs e)
         {
-            if (hotkeyManager != null)
-                hotkeyManager.Unregister();
+            hotkeyManager?.Unregister();
 
             var prefsForm = new PreferencesForm(selectedDevices, useHotkey, hotkeyModifiers, hotkeyKey);
 
@@ -1004,17 +936,16 @@ namespace HardwareToggle
                 hotkeyModifiers = prefsForm.HotkeyModifiers;
                 hotkeyKey = prefsForm.HotkeyKey;
 
-                if (hotkeyWindow != null)
-                {
-                    hotkeyWindow.Dispose();
-                    hotkeyWindow = null;
-                }
+                hotkeyWindow?.Dispose();
+                hotkeyWindow = null;
+                hotkeyManager = null;
 
                 InitializeHotkey();
-                UpdateTrayIcon();
+                UpdateTrayIconAsync();
             }
             else
             {
+                // Re-register old hotkey if user cancelled
                 if (useHotkey && selectedDevices.Count > 0)
                     InitializeHotkey();
             }
@@ -1022,17 +953,14 @@ namespace HardwareToggle
 
         private void Exit_Click(object sender, EventArgs e)
         {
-            if (hotkeyManager != null)
-                hotkeyManager.Unregister();
-
-            if (hotkeyWindow != null)
-                hotkeyWindow.Dispose();
-
-            if (statusTimer != null)
-                statusTimer.Dispose();
+            hotkeyManager?.Unregister();
+            hotkeyWindow?.Dispose();
+            statusTimer?.Dispose();
 
             trayIcon.Visible = false;
             trayIcon.Dispose();
+
+            _invokeForm?.Dispose();
             Application.Exit();
         }
     }
@@ -1052,9 +980,8 @@ namespace HardwareToggle
                     MessageBoxIcon.Warning);
 
                 if (result == DialogResult.Yes)
-                {
                     RestartAsAdministrator();
-                }
+
                 return;
             }
 
@@ -1072,21 +999,17 @@ namespace HardwareToggle
 
         private static void RestartAsAdministrator()
         {
-            var startInfo = new ProcessStartInfo
-            {
-                UseShellExecute = true,
-                WorkingDirectory = Environment.CurrentDirectory,
-                FileName = Application.ExecutablePath,
-                Verb = "runas"
-            };
-
             try
             {
-                Process.Start(startInfo);
+                Process.Start(new ProcessStartInfo
+                {
+                    UseShellExecute = true,
+                    WorkingDirectory = Environment.CurrentDirectory,
+                    FileName = Application.ExecutablePath,
+                    Verb = "runas"
+                });
             }
-            catch
-            {
-            }
+            catch { /* User declined UAC */ }
         }
     }
 }
